@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
-"""omp-providers — configure custom OpenAI-compatible providers for omp.
+"""omp-providers - configure custom OpenAI-compatible providers for omp.
 
 omp has no native "custom provider" UI: providers are declared in
 `~/.omp/agent/models.yml` under a `providers:` root key (see the omp docs:
 "Model and Provider Configuration"). This helper detects your omp install,
 walks you through adding an OpenAI/Anthropic-compatible endpoint, probes the
-endpoint for its model list, and writes a valid models.yml — plus one-file
+endpoint for its model list, and writes a valid models.yml - plus one-file
 export/import so you can clone your provider config onto another machine.
+Runs on Linux, macOS, and Windows (see README for per-OS install commands).
 
 Usage:
-    python3 omp_helper.py                      # interactive menu
-    python3 omp_helper.py status               # omp + config detection
-    python3 omp_helper.py list                 # providers in models.yml
-    python3 omp_helper.py add [opts]           # add a provider (wizard if no opts)
-    python3 omp_helper.py remove <id>          # remove a provider
-    python3 omp_helper.py doctor               # validate models.yml + probe endpoints
-    python3 omp_helper.py export <path>        # copy models.yml out (transferable)
-    python3 omp_helper.py import <path>        # merge a models.yml in
-    python3 omp_helper.py install-omp          # run the official installer
+    python omp_helper.py                       # interactive menu
+    python omp_helper.py status                # omp + config detection
+    python omp_helper.py list                  # providers in models.yml
+    python omp_helper.py add [opts]            # add a provider (wizard if no opts)
+    python omp_helper.py remove <id>           # remove a provider
+    python omp_helper.py doctor                # validate models.yml + probe endpoints
+    python omp_helper.py export <path>         # copy models.yml out (transferable)
+    python omp_helper.py import <path>         # merge a models.yml in
+    python omp_helper.py install-omp           # run the official installer
 
 Key flags for `add` (non-interactive when given):
     --id ID --base-url URL [--api openai-completions|openai-responses|anthropic-messages]
@@ -31,6 +32,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import locale
 import os
 import shutil
 import subprocess
@@ -44,39 +46,89 @@ try:
     import yaml
 except ImportError:
     sys.stderr.write(
-        "omp-providers needs PyYAML:  python3 -m pip install pyyaml\n"
+        "omp-providers needs PyYAML; install it with:\n"
+        f'  "{sys.executable}" -m pip install pyyaml\n'
     )
     sys.exit(2)
 
 PROBE_TIMEOUT = 8.0
 DEFAULT_MODELS_YML_NAME = "models.yml"
 VALID_APIS = ("openai-completions", "openai-responses", "anthropic-messages")
-INSTALL_CMD = "curl -fsSL https://omp.sh/install | sh"
+IS_WINDOWS = os.name == "nt"
+IS_MACOS = sys.platform == "darwin"
+INSTALL_URL_SH = "https://omp.sh/install"
+INSTALL_URL_PS1 = "https://omp.sh/install.ps1"
+OMP_EXE_NAMES = ("omp.exe", "omp.cmd", "omp") if IS_WINDOWS else ("omp",)
 
 
-# --------------------------------------------------------------------------
-# omp / config detection
-# --------------------------------------------------------------------------
+def install_hint() -> str:
+    """Copy-pasteable official installer for this OS (omp ships two)."""
+    if IS_WINDOWS:
+        return f'powershell -NoProfile -Command "irm {INSTALL_URL_PS1} | iex"'
+    return f"curl -fsSL {INSTALL_URL_SH} | sh"
+
+
+def install_argv() -> list[str] | None:
+    """Launch the same installer through this OS's shell; None if it has none."""
+    if IS_WINDOWS:
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if not shell:
+            return None
+        return [shell, "-NoProfile", "-Command", f"irm {INSTALL_URL_PS1} | iex"]
+    shell = shutil.which("sh")
+    if not shell:
+        return None
+    return [shell, "-c", f"curl -fsSL {INSTALL_URL_SH} | sh"]
+
+
+def run_capture(argv: list[str], timeout: float) -> subprocess.CompletedProcess | None:
+    """Run a child process and capture its UTF-8 output.
+
+    omp emits UTF-8 (box-drawing tables included) on every platform, so the
+    decode is pinned instead of trusting the Windows ANSI code page, which may
+    not map the bytes at all. Returns None when the process cannot start.
+    """
+    try:
+        return subprocess.run(argv, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
 
 def omp_binary() -> Path | None:
-    p = shutil.which("omp")
-    if p:
-        return Path(p)
-    for cand in (Path.home() / ".local/bin/omp", Path("/usr/local/bin/omp"),
-                 Path.home() / ".bun/bin/omp"):
-        if cand.exists():
-            return cand
+    for name in ("omp", *OMP_EXE_NAMES):
+        p = shutil.which(name)
+        if p:
+            return Path(p)
+    dirs = [os.environ.get("PI_INSTALL_DIR"),
+            str(Path.home() / ".local" / "bin"),
+            str(Path.home() / ".bun" / "bin")]
+    if IS_WINDOWS:
+        for var, sub in (("LOCALAPPDATA", "omp"), ("APPDATA", "npm"),
+                         ("LOCALAPPDATA", "Programs/omp")):
+            root = os.environ.get(var)
+            if root:
+                dirs.append(str(Path(root) / sub))
+    elif IS_MACOS:
+        dirs += ["/usr/local/bin", "/opt/homebrew/bin"]
+    else:
+        dirs.append("/usr/local/bin")
+    for d in dirs:
+        if not d:
+            continue
+        for name in OMP_EXE_NAMES:
+            cand = Path(d) / name
+            if cand.is_file():
+                return cand
     return None
 
 
 def omp_version(binary: Path) -> str | None:
-    try:
-        out = subprocess.run([str(binary), "--version"], capture_output=True,
-                             text=True, timeout=10)
-        line = (out.stdout or out.stderr).strip().splitlines()
-        return line[0] if line else None
-    except Exception:
+    r = run_capture([str(binary), "--version"], timeout=10)
+    if r is None:
         return None
+    line = (r.stdout or r.stderr or "").strip().splitlines()
+    return line[0] if line else None
 
 
 def agent_dir() -> Path:
@@ -85,14 +137,10 @@ def agent_dir() -> Path:
     fall back to the documented default when omp isn't installed yet."""
     b = omp_binary()
     if b:
-        try:
-            out = subprocess.run([str(b), "config", "path"], capture_output=True,
-                                 text=True, timeout=10)
-            line = (out.stdout or "").strip()
-            if out.returncode == 0 and line:
-                return Path(line).expanduser()
-        except Exception:  # noqa: BLE001 - older builds may lack the subcommand
-            pass
+        r = run_capture([str(b), "config", "path"], timeout=10)
+        line = (r.stdout or "").strip() if r is not None else ""
+        if r is not None and r.returncode == 0 and line:
+            return Path(line).expanduser()
     override = os.environ.get("PI_CODING_AGENT_DIR")
     if override:
         return Path(override).expanduser()
@@ -110,10 +158,31 @@ def models_yml_path(create_parent: bool = False) -> Path:
     return d / DEFAULT_MODELS_YML_NAME
 
 
+def read_text(path: Path) -> str:
+    """Read a config file as UTF-8. Files written by older builds in the
+    Windows ANSI code page are decoded with the locale encoding instead of
+    aborting; the next write normalizes them to UTF-8."""
+    data = path.read_bytes()
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        enc = locale.getpreferredencoding(False) or "cp1252"
+        if enc.lower().replace("-", "").replace("_", "") == "utf8":
+            enc = "cp1252"
+        return data.decode(enc, "replace")
+
+
+def write_text(path: Path, text: str) -> None:
+    """Always UTF-8 with LF: models.yml travels between OSes via export/import.
+    Explicit open() keeps this working on older interpreters too."""
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
 def load_config(path: Path) -> dict:
     if not path.exists():
         return {}
-    data = yaml.safe_load(path.read_text()) or {}
+    data = yaml.safe_load(read_text(path)) or {}
     if not isinstance(data, dict):
         sys.exit(f"error: {path} is not a mapping at the root")
     return data
@@ -125,11 +194,12 @@ def save_config(path: Path, cfg: dict) -> Path:
         backup = path.with_name(path.name + ".bak-" + time.strftime("%Y%m%d-%H%M%S"))
         shutil.copy2(path, backup)
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = ("# omp custom providers — managed by omp-providers (edits preserved).\n"
+    header = ("# omp custom providers - managed by omp-providers (edits preserved).\n"
               "# Docs: 'Model and Provider Configuration' (models.yml). Only the\n"
               "# `providers:` root key configures model behavior.\n")
-    body = yaml.safe_dump(cfg, sort_keys=False, default_flow_style=False, indent=2)
-    path.write_text(header + body)
+    body = yaml.safe_dump(cfg, sort_keys=False, default_flow_style=False, indent=2,
+                          allow_unicode=True)
+    write_text(path, header + body)
     return backup
 
 
@@ -343,7 +413,7 @@ def build_provider(args) -> tuple[str, dict]:
             print("\nAuthentication?")
             print("  1) keyless (local/unauthenticated server)")
             print("  2) API key from an environment variable (recommended: portable across machines)")
-            print("  3) API key literal (stored in models.yml — travels with the file)")
+            print("  3) API key literal (stored in models.yml - travels with the file)")
             choice = ask("Choice", "1")
             if choice == "2":
                 env_var = ask("Environment variable name", "MY_PROVIDER_API_KEY")
@@ -378,7 +448,7 @@ def build_provider(args) -> tuple[str, dict]:
     err = None
     show_key = api_key_value if not keyless else "none"
     if args.discover or (args.model is None and sys.stdin.isatty()):
-        print(f"\nProbing {provider['baseUrl']} for models …")
+        print(f"\nProbing {provider['baseUrl']} for models ...")
         discovered, norm, err = probe_models(provider["baseUrl"], api, show_key, auth_header)
         if norm and norm != provider["baseUrl"]:
             print(f"  (models endpoint is {norm}; keeping baseUrl as configured)")
@@ -508,14 +578,14 @@ def cmd_status(_args) -> int:
     if b:
         print(f"omp:           {b}  ({omp_version(b) or 'version unknown'})")
     else:
-        print(f"omp:           NOT FOUND — install with:\n                 {INSTALL_CMD}")
+        print(f"omp:           NOT FOUND - install with:\n                 {install_hint()}")
     path = models_yml_path()
     cfg = load_config(path)
     provs = (cfg.get("providers") or {}) if isinstance(cfg.get("providers"), dict) else {}
     print(f"agent dir:     {agent_dir()}")
     print(f"models.yml:    {path}  ({'exists' if path.exists() else 'not created yet'})")
     print(f"providers:     {', '.join(provs) if provs else '(none defined)'}")
-    print("built-in providers (anthropic, openai, …) ship with omp; models.yml only\n"
+    print("built-in providers (anthropic, openai, ...) ship with omp; models.yml only\n"
           "declares custom ones and overrides.")
     return 0
 
@@ -545,7 +615,7 @@ def cmd_add(args) -> int:
     iid, provider = build_provider(args)
     if iid in provs and not args.overwrite:
         if sys.stdin.isatty():
-            if not ask_bool(f"provider '{iid}' already exists — overwrite?", False):
+            if not ask_bool(f"provider '{iid}' already exists - overwrite?", False):
                 sys.exit("aborted")
         else:
             sys.exit(f"error: provider '{iid}' exists (use --overwrite)")
@@ -573,10 +643,10 @@ def cmd_remove(args) -> int:
 def cmd_doctor(args) -> int:
     path = models_yml_path()
     if not path.exists():
-        print(f"{path}: missing — nothing to validate")
+        print(f"{path}: missing - nothing to validate")
         return 0
     try:
-        cfg = yaml.safe_load(path.read_text())
+        cfg = yaml.safe_load(read_text(path))
     except yaml.YAMLError as e:
         print(f"YAML error in {path}: {e}")
         return 1
@@ -620,20 +690,21 @@ def cmd_doctor(args) -> int:
             else:
                 have = {m.get("id") for m in models}
                 disc = {m["id"] for m in models_found}
-                print(f"         probe: {norm} — {len(models_found)} model(s)"
+                print(f"         probe: {norm} - {len(models_found)} model(s)"
                       + (f", missing from config: {', '.join(sorted(disc - have))}"
                          if disc - have else ""))
     if bad:
-        print(f"\n{bad} problem(s) found; omp skips the file on schema errors — fix before launching")
+        print(f"\n{bad} problem(s) found; omp skips the file on schema errors - fix before launching")
         return 1
     print("\nmodels.yml is structurally valid")
     b = omp_binary()
     if b and not args.no_cross_check:
-        r = subprocess.run([str(b), "models"], capture_output=True, text=True, timeout=60)
-        ok = r.returncode == 0
+        r = run_capture([str(b), "models"], timeout=60)
+        ok = r is not None and r.returncode == 0
         print(f"omp models cross-check: {'OK' if ok else 'FAILED'}")
         if not ok:
-            print((r.stderr or r.stdout)[:2000])
+            print((r.stderr or r.stdout or "")[:2000] if r is not None
+                  else "omp could not be started")
             return 1
     return 0
 
@@ -655,7 +726,7 @@ def cmd_import(args) -> int:
     src = Path(args.path).expanduser()
     if not src.exists():
         sys.exit(f"error: {src} not found")
-    incoming = yaml.safe_load(src.read_text()) or {}
+    incoming = yaml.safe_load(read_text(src)) or {}
     provs_in = incoming.get("providers")
     if not isinstance(provs_in, dict):
         sys.exit(f"error: {src} has no `providers:` mapping")
@@ -675,15 +746,30 @@ def cmd_import(args) -> int:
 
 
 def cmd_install_omp(args) -> int:
-    if omp_binary() and not args.force:
-        print(f"omp already installed: {omp_binary()} ({omp_version(omp_binary())})")
+    existing = omp_binary()
+    if existing and not args.force:
+        print(f"omp already installed: {existing} ({omp_version(existing) or 'version unknown'})")
         return 0
-    print(f"Running: {INSTALL_CMD}")
-    r = subprocess.run(["sh", "-c", INSTALL_CMD])
+    argv = install_argv()
+    if argv is None:
+        print(f"error: no shell found to run the official installer.\n"
+              f"Run it yourself:\n  {install_hint()}")
+        return 1
+    print(f"Running: {install_hint()}")
+    try:
+        r = subprocess.run(argv)
+    except OSError as e:
+        print(f"error: could not start the installer ({e}).\n"
+              f"Run it yourself:\n  {install_hint()}")
+        return 1
     if r.returncode != 0:
         return r.returncode
     b = omp_binary()
-    print(f"installed: {b} ({omp_version(b) if b else 'restart your shell / check PATH'})")
+    if b:
+        print(f"installed: {b} ({omp_version(b) or 'version unknown'})")
+    else:
+        print("installer finished but omp is not visible yet - open a new terminal "
+              "(PATH was updated) and run: omp_helper.py status")
     return 0
 
 
@@ -692,7 +778,7 @@ def cmd_install_omp(args) -> int:
 # --------------------------------------------------------------------------
 
 def menu() -> int:
-    print("omp-providers — custom provider configurator\n")
+    print("omp-providers - custom provider configurator\n")
     cmd_status(None)
     print("\nWhat do you want to do?")
     print("  1) add a custom OpenAI-compatible provider (guided)")
@@ -730,6 +816,13 @@ def menu() -> int:
 
 
 def main(argv=None) -> int:
+    # Windows redirects stdout through the ANSI code page, which can fail on a
+    # non-ASCII model id or user-name path; degrade to escapes, never crash.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(prog="omp-providers", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd")
 
@@ -803,4 +896,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         print("\naborted")
+        sys.exit(130)
+    except EOFError:  # Ctrl-Z / closed stdin at a prompt
+        print("\naborted (no input)")
         sys.exit(130)
